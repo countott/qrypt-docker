@@ -513,7 +513,17 @@ static inline void hostAsgnCconfig(struct fuse_config *conf,
 	bool direct_io,
 	bool use_ino)
 {
+#if defined(__linux__)
+	// Keep the ownership and mode overrides parsed by libfuse3, including
+	// explicit zero values. Retain cgofuse's reset for other fields.
+	*conf = (struct fuse_config){
+		.set_uid = conf->set_uid, .uid = conf->uid,
+		.set_gid = conf->set_gid, .gid = conf->gid,
+		.set_mode = conf->set_mode, .umask = conf->umask,
+	};
+#else
 	memset(conf, 0, sizeof *conf);
+#endif
 	conf->direct_io = direct_io;
 	conf->use_ino = use_ino;
 }
