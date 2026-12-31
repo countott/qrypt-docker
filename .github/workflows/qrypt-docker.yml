@@ -6,6 +6,8 @@ on:
     paths:
       - .github/workflows/qrypt-docker.yml
       - docker/fuse3-permissions.patch
+      - docker/mount-retry.patch
+      - internal/cli/mount/attach.go
       - docker/check-fuse3.sh
   workflow_dispatch:
     inputs:
@@ -84,15 +86,17 @@ jobs:
           ref: ${{ steps.release.outputs.upstream }}
           persist-credentials: false
           path: upstream
-      - name: Apply the permission fix and build with the upstream Dockerfile
+      - name: Apply FUSE3 and mount timeout patches and build with the upstream Dockerfile
         if: steps.release.outputs.tag
         env:
           VERSION: ${{ steps.release.outputs.version }}
           COMMIT: ${{ steps.release.outputs.upstream }}
         run: |
           set -euo pipefail
-          git -C upstream apply --check "$PWD/fork/docker/fuse3-permissions.patch"
-          git -C upstream apply "$PWD/fork/docker/fuse3-permissions.patch"
+          patches=("$PWD/fork/docker/fuse3-permissions.patch" "$PWD/fork/docker/mount-retry.patch")
+          git -C fork apply --reverse --check "${patches[@]}"
+          git -C upstream apply --check --whitespace=error-all "${patches[@]}"
+          git -C upstream apply --whitespace=error-all "${patches[@]}"
           docker build --platform linux/amd64 --build-arg VERSION="$VERSION" \
             --build-arg COMMIT="${COMMIT:0:7}" --build-arg DIRTY=true \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \

@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -68,6 +69,8 @@ func runAttach(rt cliruntime.Runtime, cmd *cobra.Command, state cliruntime.Confi
 	logging.L.Infof("Mounted at %s. Press Ctrl+C to unmount.", mountPoint)
 	fmt.Fprintf(cmd.ErrOrStderr(), "%s\n", loc.T("out.mount.mounted", mountPoint))
 
+	const timeoutLimit = 3
+	consecutiveTimeouts := 0
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -76,9 +79,20 @@ func runAttach(rt cliruntime.Runtime, cmd *cobra.Command, state cliruntime.Confi
 			detach()
 			return nil
 		case <-ticker.C:
-			listCtx, cancelList := context.WithTimeout(context.Background(), 5*time.Second)
+			listCtx, cancelList := context.WithTimeout(ctx, 5*time.Second)
 			mounts, err := client.ListMounts(listCtx)
 			cancelList()
+			if ctx.Err() != nil {
+				// A requested shutdown takes precedence over a pending poll.
+				return nil
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				consecutiveTimeouts++
+				logging.L.Warnf("Mount status timed out (%d/%d)", consecutiveTimeouts, timeoutLimit)
+				if consecutiveTimeouts < timeoutLimit {
+					continue
+				}
+			}
 			if err != nil {
 				logging.L.Warnf("Mount stopped unexpectedly: %v", err)
 				detach()
@@ -97,6 +111,10 @@ func runAttach(rt cliruntime.Runtime, cmd *cobra.Command, state cliruntime.Confi
 				detachOnce.Do(func() {})
 				logging.L.Infof("Mount %s was detached by another client", mountPoint)
 				return nil
+			}
+			if consecutiveTimeouts > 0 {
+				logging.L.Infof("Mount status recovered after %d timeout(s)", consecutiveTimeouts)
+				consecutiveTimeouts = 0
 			}
 		}
 	}

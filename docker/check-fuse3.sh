@@ -48,8 +48,8 @@ cid=$(docker run --name "$name" "${security[@]}" -d --network none --cap-add SYS
   --device /dev/fuse --entrypoint /bin/sh "$image" -ec '
     umask 000
     command -v fusermount3 >/dev/null
-    mkdir -m 700 /root/.qrypt
-    mkdir /tmp/remote /tmp/view
+    mkdir -p -m 700 /root/.qrypt
+    mkdir -p /tmp/remote /tmp/view
     printf check-seek-ok > /tmp/remote/sample.bin
     cat > /root/.qrypt/qrypt.toml <<EOF
 version = "1"
@@ -66,16 +66,18 @@ root_path = "/tmp/remote"
 EOF
     exec /usr/local/bin/qrypt mount fixture --stop-core
   ')
-mounted=false
-for _ in {1..60}; do
-  [[ $(docker inspect --format '{{.State.Running}}' "$cid") == true ]] || exit 1
-  if docker exec "$cid" sh -c 'grep -q " /tmp/view .* - fuse.qrypt " /proc/self/mountinfo'; then
-    mounted=true
-    break
-  fi
-  sleep 0.5
-done
-[[ $mounted == true ]] || { echo "qrypt mount timed out" >&2; exit 1; }
+wait_mounted() {
+  for _ in {1..60}; do
+    [[ $(docker inspect --format '{{.State.Running}}' "$cid") == true ]] || return 1
+    if docker exec "$cid" sh -c 'grep -q " /tmp/view .* - fuse.qrypt " /proc/self/mountinfo'; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "qrypt mount timed out" >&2
+  return 1
+}
+wait_mounted
 for id in 0:0 99:100; do
   docker exec --user "$id" "$cid" sh -ec '
     cd /tmp/view
@@ -86,3 +88,39 @@ for id in 0:0 99:100; do
 done
 docker stop --time 65 "$cid" >/dev/null
 test "$(docker inspect --format '{{.State.ExitCode}}' "$cid")" = 0
+
+# Reuse only this private fixture. Pause its Core while PID 1 continues polling.
+# Wait for log events instead of assuming the scheduler runs at exact intervals.
+wait_log() {
+  for _ in {1..60}; do
+    if docker logs "$cid" 2>&1 | grep -F -- "$1" >/dev/null; then return 0; fi
+    [[ $(docker inspect --format '{{.State.Running}}' "$cid") == true ]] || break
+    sleep 0.5
+  done
+  echo "Missing event: $1" >&2
+  return 1
+}
+docker start "$cid" >/dev/null
+wait_mounted
+core=$(docker exec "$cid" sh -ec '
+  for proc in /proc/[0-9]*; do
+    case "$(tr "\000" " " < "$proc/cmdline" 2>/dev/null)" in
+      */qrypt\ core\ serve\ *) echo "${proc##*/}" ;;
+    esac
+  done
+')
+[[ $core =~ ^[0-9]+$ && $core -gt 1 ]]
+docker exec "$cid" kill -STOP "$core"
+wait_log 'Mount status timed out (2/3)'
+docker exec "$cid" kill -CONT "$core"
+wait_log 'Mount status recovered after 2 timeout(s)'
+test "$(timeout 10 docker exec --user 99:100 "$cid" cat /tmp/view/sample.bin)" = check-seek-ok
+echo 'Recovered from two timeouts with the original mount'
+
+docker exec "$cid" kill -STOP "$core"
+wait_log 'Mount status timed out (3/3)'
+docker exec "$cid" kill -CONT "$core"
+test "$(timeout 45 docker wait "$cid")" = 1
+test "$(docker logs "$cid" 2>&1 | grep -Fc 'Mount status timed out (1/3)')" = 2
+test "$(docker logs "$cid" 2>&1 | grep -Fc 'Mount status timed out (2/3)')" = 2
+echo 'Successful poll reset the counter. Three consecutive timeouts ended the mount.'

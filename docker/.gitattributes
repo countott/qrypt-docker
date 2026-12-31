@@ -1,0 +1,2 @@
+# Unified diffs prefix unchanged Go lines with a space before their tabs.
+*.patch whitespace=-space-before-tab
